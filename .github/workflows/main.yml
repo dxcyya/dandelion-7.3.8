@@ -1,0 +1,101 @@
+name: Build Linux 7.3.8 & Redroid 13
+
+on:
+  workflow_dispatch: # 允许手动触发
+
+jobs:
+  build-kernel:
+    name: Compile Linux 7.3.8 Kernel
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout dandelion-7.3.8 repo
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libncurses-dev libssl-dev python3 python-is-python3 ccache
+
+      - name: Setup Clang Toolchain
+        run: |
+          wget https://github.com/clang-mirror/clang/releases/download/18.0.1/clang+llvm-18.0.1-x86_64-linux-gnu.tar.xz
+          tar -xf clang+llvm-18.0.1-x86_64-linux-gnu.tar.xz
+          echo "$GITHUB_WORKSPACE/clang+llvm-18.0.1-x86_64-linux-gnu/bin" >> $GITHUB_PATH
+
+      - name: Download Linux 7.3.8 Source
+        run: |
+          wget https://mirrors.hust.edu.cn/kernel.org/linux/kernel/v7.x/linux-7.3.8.tar.gz
+          tar -zxvf linux-7.3.8.tar.gz
+          mv linux-7.3.8 kernel-7.3
+
+      - name: Apply PowerVR & Vulkan Patches
+        run: |
+          cd kernel-7.3
+          # 这里调用原作者的硬核补丁脚本
+          chmod +x ../tools/t203-powervr/kernel/*.sh
+          ../tools/t203-powervr/kernel/patch_kernel_dmabuf_a.sh || true
+          # 根据实际脚本名称补充其他补丁命令
+
+      - name: Compile Kernel
+        run: |
+          cd kernel-7.3
+          make ARCH=arm64 dandelion_defconfig
+          make ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc)
+
+      - name: Upload Kernel Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-7.3.8-image
+          path: kernel-7.3/arch/arm64/boot/Image.gz-dtb
+
+  build-redroid:
+    name: Compile Redroid 13
+    runs-on: ubuntu-latest
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h
+
+      - name: Create Swap File (Prevent OOM)
+        run: |
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
+      - name: Install AOSP Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev libc6-dev-i386 x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev xsltproc unzip python3
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Initialize Redroid 13 Repo
+        run: |
+          curl https://storage.googleapis.com/git-repo-downloads/repo > repo
+          chmod a+x repo
+          ./repo init -u https://github.com/remote-android/redroid-manifest.git -b android-13.0.0_r41 --depth=1
+          ./repo sync -c -j4 --no-tags --optimized-fetch
+
+      - name: Build Redroid 13
+        run: |
+          source build/envsetup.sh
+          lunch redroid_arm64-userdebug
+          make -j4
+
+      - name: Upload Redroid System Image
+        uses: actions/upload-artifact@v4
+        with:
+          name: redroid-13-system
+          path: out/target/product/redroid_arm64/system.img
