@@ -1,101 +1,129 @@
-name: Build Linux 7.3.8 & Redroid 13
-
+name: dandelion-7.3.8 full stack
 on:
-  workflow_dispatch: # 允许手动触发
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build-kernel:
-    name: Compile Linux 7.3.8 Kernel
+  kernel:
     runs-on: ubuntu-latest
+    outputs:
+      kernel-artifact: kernel-out
     steps:
-      - name: Checkout dandelion-7.3.8 repo
+      - name: Checkout Simlalsy dandelion-7.3.8
         uses: actions/checkout@v4
-
-      - name: Free up disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h
+        with:
+          repository: Simlalsy/dandelion-7.3.8
+          path: dandelion
+          ref: main
 
       - name: Install dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y bc bison flex libncurses-dev libssl-dev python3 python-is-python3 ccache
+          sudo apt update -y
+          sudo apt install -y clang lld bison flex libelf-dev libssl-dev git wget xz-utils python3 python3-pip
 
-      - name: Setup Clang Toolchain
+      - name: Cache Linux 7.3.8
+        id: cache-kernel
+        uses: actions/cache@v4
+        with:
+          path: linux-7.3.8
+          key: linux-7.3.8-stable
+
+      - name: Fetch Linux 7.3.8
+        if: steps.cache-kernel.outputs.cache-hit != 'true'
         run: |
-          wget https://github.com/clang-mirror/clang/releases/download/18.0.1/clang+llvm-18.0.1-x86_64-linux-gnu.tar.xz
-          tar -xf clang+llvm-18.0.1-x86_64-linux-gnu.tar.xz
-          echo "$GITHUB_WORKSPACE/clang+llvm-18.0.1-x86_64-linux-gnu/bin" >> $GITHUB_PATH
+          wget -q https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz
+          tar -xf linux-7.3.8.tar.xz
 
-      - name: Download Linux 7.3.8 Source
+      - name: Prepare & apply kernel patches
         run: |
-          wget https://mirrors.hust.edu.cn/kernel.org/linux/kernel/v7.x/linux-7.3.8.tar.gz
-          tar -zxvf linux-7.3.8.tar.gz
-          mv linux-7.3.8 kernel-7.3
+          cd linux-7.3.8
+          cp -r ../dandelion/tools/t203-powervr ./tools/dandelion
+          # 应用作者内核补丁
+          for p in ./tools/dandelion/kernel/patch_*.patch; do
+            echo "Applying $p"
+            patch -p1 < "$p"
+          done
+          # 这里你需要自行放入：匹配版本的 Silex Rogue DDK 源码包
+          # 然后执行作者的 GPU 模块补丁脚本
+          # python3 ./tools/dandelion/gpu/pad_silex_this_module.py
+          # python3 ./tools/dandelion/gpu/patch_silex_noswiotlb.py
 
-      - name: Apply PowerVR & Vulkan Patches
+      - name: Kernel config & build
         run: |
-          cd kernel-7.3
-          # 这里调用原作者的硬核补丁脚本
-          chmod +x ../tools/t203-powervr/kernel/*.sh
-          ../tools/t203-powervr/kernel/patch_kernel_dmabuf_a.sh || true
-          # 根据实际脚本名称补充其他补丁命令
+          cd linux-7.3.8
+          # 重点：这里你后续要替换成作者对应的 dandelion .config
+          make ARCH=arm64 LLVM=1 defconfig
+          # cp ../your-dandelion.config .config
+          # make ARCH=arm64 LLVM=1 olddefconfig
+          make ARCH=arm64 LLVM=1 -j$(nproc) Image.gz dtbs modules
 
-      - name: Compile Kernel
+      - name: Package kernel outputs
         run: |
-          cd kernel-7.3
-          make ARCH=arm64 dandelion_defconfig
-          make ARCH=arm64 CC=clang CLANG_TRIPLE=aarch64-linux-gnu- CROSS_COMPILE=aarch64-linux-gnu- -j$(nproc)
+          mkdir -p kernel-out
+          cp linux-7.3.8/arch/arm64/boot/Image.gz kernel-out/
+          cp linux-7.3.8/arch/arm64/boot/dts/mediatek/*.dtb kernel-out/
+          make -C linux-7.3.8 INSTALL_MOD_PATH=./kernel-out modules_install
+          tar -czf kernel-out/modules.tar.gz kernel-out/lib/modules
+        shell: bash
 
-      - name: Upload Kernel Image
+      - name: Upload kernel artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: linux-7.3.8-image
-          path: kernel-7.3/arch/arm64/boot/Image.gz-dtb
+          name: kernel-out
+          path: kernel-out
 
-  build-redroid:
-    name: Compile Redroid 13
+  user-shims:
+    needs: kernel
     runs-on: ubuntu-latest
     steps:
-      - name: Free up disk space
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache/CodeQL
-          df -h
-
-      - name: Create Swap File (Prevent OOM)
-        run: |
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
-          free -h
-
-      - name: Install AOSP Dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y git-core gnupg flex bison build-essential zip curl zlib1g-dev libc6-dev-i386 x11proto-core-dev libx11-dev lib32z1-dev libgl1-mesa-dev xsltproc unzip python3
-
-      - name: Setup Java 17
-        uses: actions/setup-java@v4
+      - name: Checkout dandelion
+        uses: actions/checkout@v4
         with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Initialize Redroid 13 Repo
+          repository: Simlalsy/dandelion-7.3.8
+          path: dandelion
+      - name: Install aarch64 cross compiler
+        run: sudo apt install -y gcc-aarch64-linux-gnu
+      - name: Build shim & validation tools
         run: |
-          curl https://storage.googleapis.com/git-repo-downloads/repo > repo
-          chmod a+x repo
-          ./repo init -u https://github.com/remote-android/redroid-manifest.git -b android-13.0.0_r41 --depth=1
-          ./repo sync -c -j4 --no-tags --optimized-fetch
-
-      - name: Build Redroid 13
-        run: |
-          source build/envsetup.sh
-          lunch redroid_arm64-userdebug
-          make -j4
-
-      - name: Upload Redroid System Image
+          cd dandelion/tools/t203-powervr
+          aarch64-linux-gnu-gcc -O2 display/vnc_ahb_shim.c -o vnc_ahb_shim
+          aarch64-linux-gnu-gcc -O2 gpu/gedfdx.c -o gedfdx
+          aarch64-linux-gnu-gcc -O2 vulkan/t206-vk-probe.c -o t206-vk-probe
+      - name: Upload shims
         uses: actions/upload-artifact@v4
         with:
-          name: redroid-13-system
-          path: out/target/product/redroid_arm64/system.img
+          name: user-shims
+          path: dandelion/tools/t203-powervr/{vnc_ahb_shim,gedfdx,t206-vk-probe}
+
+  redroid13:
+    needs: kernel
+    # 免费 runner 非常容易超时、磁盘爆满，优先自托管 runner
+    runs-on: ubuntu-latest
+    if: false # 先关闭，本地/自托管跑通后再打开
+    steps:
+      - name: Install AOSP build deps
+        run: |
+          sudo apt update -y
+          sudo apt install -y git repo python3 openjdk-11-jdk
+      - name: Init & sync AOSP + Redroid 13
+        run: |
+          mkdir -p aosp
+          cd aosp
+          repo init -u https://android.googlesource.com/platform/manifest -b android-13.0.0_rxx
+          # 加入 redroid 的 local_manifest，再按作者文档加入 vendor 配置
+          repo sync -j4
+      - name: Build Redroid 13
+        run: |
+          cd aosp
+          source build/envsetup.sh
+          lunch redroid_dandelion-userdebug
+          # 这里要提前放入原厂 PowerVR EGL/GLES/Vulkan/gralloc 闭包库
+          make -j$(nproc)
+      - name: Upload system images
+        uses: actions/upload-artifact@v4
+        with:
+          name: redroid-images
+          path: aosp/out/target/product/*/system.img
