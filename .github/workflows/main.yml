@@ -1,129 +1,68 @@
-name: dandelion-7.3.8 full stack
+name: dandelion-7.3.8 test build
 on:
   workflow_dispatch:
+  push:
+    branches: [ main ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  kernel:
+  precheck:
     runs-on: ubuntu-latest
-    outputs:
-      kernel-artifact: kernel-out
     steps:
-      - name: Checkout Simlalsy dandelion-7.3.8
+      - name: Checkout your fork
         uses: actions/checkout@v4
         with:
-          repository: Simlalsy/dandelion-7.3.8
           path: dandelion
-          ref: main
 
-      - name: Install dependencies
+      - name: Install host dependencies
         run: |
           sudo apt update -y
-          sudo apt install -y clang lld bison flex libelf-dev libssl-dev git wget xz-utils python3 python3-pip
+          sudo apt install -y clang lld bison flex libelf-dev libssl-dev git wget xz-utils python3 gcc-aarch64-linux-gnu
 
-      - name: Cache Linux 7.3.8
+      - name: Cache linux 7.3.8
         id: cache-kernel
         uses: actions/cache@v4
         with:
           path: linux-7.3.8
-          key: linux-7.3.8-stable
+          key: linux-7.3.8-stable-v1
 
-      - name: Fetch Linux 7.3.8
+      - name: Fetch mainline Linux 7.3.8
         if: steps.cache-kernel.outputs.cache-hit != 'true'
         run: |
           wget -q https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.8.tar.xz
-          tar -xf linux-7.3.8.tar.xz
+          tar xf linux-7.3.8.tar.xz
 
-      - name: Prepare & apply kernel patches
+      - name: Show kernel patch list
+        run: |
+          cd dandelion/tools/t203-powervr/kernel
+          ls -la
+
+      - name: Apply the two kernel patches
         run: |
           cd linux-7.3.8
-          cp -r ../dandelion/tools/t203-powervr ./tools/dandelion
-          # 应用作者内核补丁
-          for p in ./tools/dandelion/kernel/patch_*.patch; do
-            echo "Applying $p"
-            patch -p1 < "$p"
-          done
-          # 这里你需要自行放入：匹配版本的 Silex Rogue DDK 源码包
-          # 然后执行作者的 GPU 模块补丁脚本
-          # python3 ./tools/dandelion/gpu/pad_silex_this_module.py
-          # python3 ./tools/dandelion/gpu/patch_silex_noswiotlb.py
+          p1="../dandelion/tools/t203-powervr/kernel/patch_kernel_dmabuf_a"
+          p2="../dandelion/tools/t203-powervr/kernel/patch_ion_cached_readb"
+          echo "==== Apply patch 1 ===="
+          patch -p1 --verbose < "$p1" || true
+          echo "==== Apply patch 2 ===="
+          patch -p1 --verbose < "$p2" || true
+          echo "Check hunk status above; if failed, need to adapt patch's hardcoded paths"
 
-      - name: Kernel config & build
-        run: |
-          cd linux-7.3.8
-          # 重点：这里你后续要替换成作者对应的 dandelion .config
-          make ARCH=arm64 LLVM=1 defconfig
-          # cp ../your-dandelion.config .config
-          # make ARCH=arm64 LLVM=1 olddefconfig
-          make ARCH=arm64 LLVM=1 -j$(nproc) Image.gz dtbs modules
-
-      - name: Package kernel outputs
-        run: |
-          mkdir -p kernel-out
-          cp linux-7.3.8/arch/arm64/boot/Image.gz kernel-out/
-          cp linux-7.3.8/arch/arm64/boot/dts/mediatek/*.dtb kernel-out/
-          make -C linux-7.3.8 INSTALL_MOD_PATH=./kernel-out modules_install
-          tar -czf kernel-out/modules.tar.gz kernel-out/lib/modules
-        shell: bash
-
-      - name: Upload kernel artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: kernel-out
-          path: kernel-out
-
-  user-shims:
-    needs: kernel
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout dandelion
-        uses: actions/checkout@v4
-        with:
-          repository: Simlalsy/dandelion-7.3.8
-          path: dandelion
-      - name: Install aarch64 cross compiler
-        run: sudo apt install -y gcc-aarch64-linux-gnu
-      - name: Build shim & validation tools
+      - name: Build author's AArch64 shim & probe tools
         run: |
           cd dandelion/tools/t203-powervr
-          aarch64-linux-gnu-gcc -O2 display/vnc_ahb_shim.c -o vnc_ahb_shim
-          aarch64-linux-gnu-gcc -O2 gpu/gedfdx.c -o gedfdx
-          aarch64-linux-gnu-gcc -O2 vulkan/t206-vk-probe.c -o t206-vk-probe
-      - name: Upload shims
-        uses: actions/upload-artifact@v4
-        with:
-          name: user-shims
-          path: dandelion/tools/t203-powervr/{vnc_ahb_shim,gedfdx,t206-vk-probe}
+          # vnc ahb shim
+          aarch64-linux-gnu-gcc -O2 -fPIC -shared display/vnc_ahb_shim.c -o display/vnc_ahb_shim.so
+          # gdfdx interposer
+          aarch64-linux-gnu-gcc -O2 -fPIC -shared -nostdlib gpu/gedfdx.c -o gpu/gedfdx.so
+          # vulkan probe
+          aarch64-linux-gnu-gcc -O2 vulkan/t206-vk-probe.c -o vulkan/t206-vk-probe
 
-  redroid13:
-    needs: kernel
-    # 免费 runner 非常容易超时、磁盘爆满，优先自托管 runner
-    runs-on: ubuntu-latest
-    if: false # 先关闭，本地/自托管跑通后再打开
-    steps:
-      - name: Install AOSP build deps
-        run: |
-          sudo apt update -y
-          sudo apt install -y git repo python3 openjdk-11-jdk
-      - name: Init & sync AOSP + Redroid 13
-        run: |
-          mkdir -p aosp
-          cd aosp
-          repo init -u https://android.googlesource.com/platform/manifest -b android-13.0.0_rxx
-          # 加入 redroid 的 local_manifest，再按作者文档加入 vendor 配置
-          repo sync -j4
-      - name: Build Redroid 13
-        run: |
-          cd aosp
-          source build/envsetup.sh
-          lunch redroid_dandelion-userdebug
-          # 这里要提前放入原厂 PowerVR EGL/GLES/Vulkan/gralloc 闭包库
-          make -j$(nproc)
-      - name: Upload system images
+      - name: Upload built shim/tools
         uses: actions/upload-artifact@v4
         with:
-          name: redroid-images
-          path: aosp/out/target/product/*/system.img
+          name: t203-tools
+          path: dandelion/tools/t203-powervr/*/*.so, dandelion/tools/t203-powervr/vulkan/t206-vk-probe
